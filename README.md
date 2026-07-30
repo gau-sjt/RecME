@@ -6,3 +6,5 @@ Private project for personalised recommendations for restaurants, hotels, attrac
 ```recommender.py``` - Contains the core recommending loop consisting of filter based recommendation. User onboarding achieved by recommending venues from each cluster and updating weights of user preference vector.
 
 ```restaurants.json``` - Ignore: It is a hardcoded dataset used to test recommender.py and outlines the structure of the dataset created by ingest.py.
+
+Will update file directory structures soon.
