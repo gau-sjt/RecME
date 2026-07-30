@@ -4,38 +4,93 @@ import json
 import pandas as pd
 from sklearn.preprocessing import StandardScaler
 from sklearn.mixture import GaussianMixture
-
-# restaurants.json should be in the same directory as this script - obtained via Google Places API
-
-with open("restaurants.json") as f:
-    data = json.load(f)
-
-# Dataframe containing data from .json file
-df = pd.DataFrame(data["restaurants"])
+from ingest import ingest_location # type: ignore
+from pathlib import Path
+import joblib
 
 feature_cols = ["price_level", "lively", "intimate", "casual", "trendy"]
-# Array containing only features used for clustering
-X = df[feature_cols].to_numpy()
 
-scaler = StandardScaler()
-scaler.fit(X)
-X_scaled = scaler.transform(X)
+class CityModelGMM:
 
-# GMM fitted to scaled features - will fine tune hyperparameters later.
-gmm = GaussianMixture(n_components=5, random_state=42)
-gmm.fit(X_scaled)
-# labels indicating assigned cluster for each restaurant in dataframe
-labels = gmm.predict(X_scaled)
+    def __init__(self, location):
+        location = (location.strip()).lower()
+        self.location = location
+        self.df = self.load_dataset()
+        X_data = self.df[feature_cols].to_numpy()
+        self.X = X_data
+        self.scaler, self.gmm, self.labels, self.scaled_X = self.load_or_create_models(X_data)
+
+    def return_models(self):
+        return self.scaler, self.gmm, self.labels, self.scaled_X
+    
+    def return_X(self):
+        return self.X
+    
+    def return_df(self):
+        return self.df
+
+    def load_dataset(self):
+        """
+        Loads dataset from files if present. If not, dataset is created using ingest_location from ingest.py
+        returns dataset as pandas dataframe.
+        Array containing only features used for clustering
+        GMM fitted to scaled features - will fine tune hyperparameters later.
+        """
+        dataset = Path(f"corpora/{self.location}.json")
+        # dataset does not exist - use ingest_location() to create a dataset for given location
+        if not dataset.exists():
+            dataset = ingest_location(self.location)
+        df = pd.DataFrame(dataset["restaurants"])
+
+        return df
+    
+    def load_or_create_models(self, X_data, k = 5):
+        """
+        Check if model is already stored. If not, model is fit and saved.
+        returns scaler, gmm model, labels and scaledX
+        """
+        scaler_path = Path(f"models/{self.location}_scaler.pkl")
+        gmm_path = Path(f"models/{self.location}_gmm.pkl")
+
+        if scaler_path.exists() and gmm_path.exists():
+            scaler = joblib.load(scaler_path)
+            gmm = joblib.load(gmm_path)
+            scaledX = scaler.transform(X_data)
+            # labels indicating assigned cluster for each restaurant in dataframe
+            labels = gmm.predict(scaledX)
+
+            return scaler, gmm, labels, scaledX
+
+        # scaler and gmm for given location does not exist - create new instances and save
+        # Create scaler
+        scaler = StandardScaler()
+        scaler.fit(X_data)
+        scaledX = scaler.transform(X_data)
+
+        # Create gmm
+        gmm = GaussianMixture(n_components=k, random_state=42)
+        gmm.fit(scaledX)
+        # labels indicating assigned cluster for each restaurant in dataframe
+        labels = gmm.predict(scaledX)
+        # Saving scaler and model
+        joblib.dump(scaler, scaler_path)
+        joblib.dump(gmm, gmm_path)
+
+        return scaler, gmm, labels, scaledX
 
 # preferences: { price_level: a, lively: b, intimate: c, casual: d, trendy: e }
 # constraints: {cuisine: [italian, chinese], location: [downtown, uptown], ...}
-def recommend(preferences, constraints):
+def recommend(preferences, constraints, model : CityModelGMM):
     """
     Recommends restuarants according to preferences and constraints. Returns a list of dictionaries containing restaurant information and scores.
     Only filters based on hard constraints and scores based on preferences and similarity distance.
     """
 
     WEIGHTS = {"vibe": 0.6, "rating": 0.2, "cuisine": 0.2}
+
+    scaler, gmm_model, labels, X_scaled = model.return_models()
+    df = model.return_df()
+    X = model.return_X()
 
     pref_row = [preferences[c] for c in feature_cols]
     pref_scaled = scaler.transform([pref_row])[0]
@@ -58,7 +113,7 @@ def recommend(preferences, constraints):
     
         if budget_max is not None and venue["price_level"] > budget_max:
             continue
-        if suburbs is not None and venue["suburb"] not in suburbs:
+        if suburbs is not None and venue["suburb"] not in suburbs:  
             continue
         if required_cuisine is not None and venue["cuisine"] not in required_cuisine:
             continue
@@ -91,14 +146,6 @@ def recommend(preferences, constraints):
             "score": round(final, 3), "breakdown": scores})
     
     return sorted(results, key=lambda x: x["score"], reverse=True)
-
-# Test cases
-# picks = recommend(
-#     {"price_level": 2, "lively": 0.7, "intimate": 0.1, "casual": 0.6, "trendy": 0.4},
-#     {"budget_max": 2, "cuisine": ["Indian", "Vietnamese"]}#, "suburbs": ["Northbridge"]},
-# )
-# for p in picks:
-#     print(p["score"], p["name"], p["suburb"], p["cuisine"])
 
 class SwipeSession:
 
