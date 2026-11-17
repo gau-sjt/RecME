@@ -1,5 +1,6 @@
 # Ingest data from Places API and store in a .json file for recommender.py to use
 # Current file for restaurants. Can use file as a template for hospitality venues in the future.
+# Will test and implement more vibe vector features later. only 4 features used so far.
 from dotenv import load_dotenv
 import os, math, json, requests # type: ignore
 from google.maps import places_v1 # type: ignore
@@ -15,7 +16,7 @@ GOOGLE_PLACES_API_KEY = os.getenv("GOOGLE_PLACES_API_KEY")
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
 
 anthropic_client = Anthropic()
-model = "claude-haiku-4-5-20251001"   # Need to test between models to find suitable one that balances cost and performance
+model = "claude-haiku-4-5-20251001"   # I still need to test between models to find suitable one that balances cost and performance but have set haiku for now
 
 CACHE = Path("geocode_cache.json")
 LOCATION_DETAILS_CACHE = Path("location_details.json")
@@ -45,6 +46,16 @@ PRICE_ENUM = {
     "PRICE_LEVEL_EXPENSIVE": 3,
     "PRICE_LEVEL_VERY_EXPENSIVE": 4,
 }
+
+VIBE_KEYS = ("lively", "intimate", "casual", "trendy")  # will test and add more features later for better recommendations.
+
+def is_valid_vector(vector):
+    """
+    Check if the vector is a dictionary and all key values are present and are floats or ints between 0 and 1. 
+    This function is used to validate preferences from LLm before saving to cache.
+    """
+    verdict = isinstance(vector, dict) and all(isinstance(vector.get(key), (int, float)) and 0 <= vector.get(key) <= 1 for key in VIBE_KEYS)
+    return verdict
 
 def _geocode(place_name):
     """
@@ -220,7 +231,7 @@ def derive_features(place_id):
     place_dict = fetch_details(place_id)
     if passes_filters(place_dict):
 
-        if place_id in preference_cache:
+        if place_id in preference_cache and is_valid_vector(preference_cache[place_id]):
             return preference_cache[place_id], place_dict
 
         payload = {}
@@ -262,7 +273,7 @@ def derive_features(place_id):
             Also return:
             - vegan: true only if reviews or attributes clearly indicate vegan options
             - gluten_free: same standard
-            - price_level: integer 1 - 4 estimated from reviews (1 = under $25pp, 2 = ~$40, 3 = ~$60, 4 = $80+). Return null if unclear.
+            - price_level: integer 1 - 4 estimated from reviews (1 = under $25pp, 2 = ~ $40, 3 = ~ $60, 4 = $80+). Return null if unclear.
 
             Base scores only on evidence given. Where reviews are thin or silent on a dimension,
             score toward the middle (0.4 - 0.6) rather than guessing extremes.
@@ -275,8 +286,11 @@ def derive_features(place_id):
         reviews = place_dict.get("reviews")
         place_reviews = []
         for review in reviews:
-            place_review = {"rating" : review.get("rating"), "text" : review.get("text")["text"]}
-            place_reviews.append(place_review)
+            text = review.get("text", {}).get("text")
+            if text:
+                place_review = {"rating" : review.get("rating"), "text" : text}
+                place_reviews.append(place_review)
+
         payload["reviews"] = place_reviews
 
         pr = place_dict.get("priceRange") or {}
@@ -304,12 +318,17 @@ def derive_features(place_id):
         raw_vector = message.content[0].text
         start, end = raw_vector.find("{"), raw_vector.rfind("}")
 
-        print(repr(raw_vector)) # Will remove later
+        print(repr(raw_vector)) # Will remove later inlcuded it for testing
 
         try:
             vector = json.loads(raw_vector[start:end + 1])
+            
         except Exception as e:
             print(f"bad JSON for {place_id}: {e}")
+            return None, None
+
+        if not is_valid_vector(vector):
+            print(f"Invalid vector for {place_id}: {vector}")
             return None, None
 
         preference_cache[place_id] = vector
@@ -328,8 +347,8 @@ def get_price_enum(place_dict, features):
     returns price_level and boolean field indicating whether a price level is present.
     """
     price_range = place_dict.get("priceRange") or {}
-    start = price_range.get("start", {}).get("units")
-    end = price_range.get("end", {}).get("units")
+    start = int(price_range.get("startPrice", {}).get("units") or 0)
+    end = int(price_range.get("endPrice", {}).get("units") or 0)
 
     vals = []
     price_level = 2
@@ -338,7 +357,9 @@ def get_price_enum(place_dict, features):
         for value in (start, end):
             if value:
                 vals.append(value)
+
         mid = sum(vals) / len(vals)
+
         if mid < PRICE_RANGE_1:
             price_level = 1
         elif mid < PRICE_RANGE_2:
@@ -367,14 +388,18 @@ def get_cuisine(place_dict):
     if no specific type available, primary type is returned or just restaurant
     """
     for type in place_dict.get("types", []):
+
         if type.endswith(CUISINE_SUFFIX) and type not in GENERIC:
             return type[: -len(CUISINE_SUFFIX)].replace("_", " ").title()
+        
     pt = place_dict.get("primaryType")
+
     return pt.replace("_", " ").title() if pt else "Restaurant"
 
 def get_suburb(place_dict):
     components = place_dict.get("addressComponents")
     targets = ['locality', 'sublocality_level_1', 'neighborhood']
+
     if components:
         for component in components:
             types = component.get("types", [])
@@ -385,7 +410,7 @@ def get_suburb(place_dict):
     # Suburb not found
     return None
 
-def to_record(place_dict, features):
+def to_record(place_id, place_dict, features):
     """
     Records all gathered data into json file to be fed into the recommender engine.
     """
@@ -393,6 +418,7 @@ def to_record(place_dict, features):
     loc = place_dict.get("location", {})
 
     return {
+        "place_id": place_id,
         "name": place_dict.get("displayName", {}).get("text"),
         "suburb": get_suburb(place_dict),
         "cuisine": get_cuisine(place_dict),
@@ -440,16 +466,24 @@ def ingest_location(location):
 
     dataset = {"restaurants" : []}
 
+    n = 0
+
     for place_id in place_ids:
+        n += 1
         try:
             features, place_dict = derive_features(place_id)
             if not features:
                 continue
-            data_entry = to_record(place_dict, features)
+            data_entry = to_record(place_id, place_dict, features)
             dataset["restaurants"].append(data_entry)
+            
 
         except Exception as e:
             print(f"{place_id} skipped: {e}")
+
+        if n % 30 == 0:
+            save_locations_cache()
+            save_pref_vectors_cache()
 
     save_locations_cache()
     save_pref_vectors_cache()
