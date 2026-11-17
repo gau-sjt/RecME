@@ -36,13 +36,9 @@ class CityModelGMM:
         Array containing only features used for clustering
         GMM fitted to scaled features - will fine tune hyperparameters later.
         """
-        dataset = Path(f"corpora/{self.location}.json")
-        # dataset does not exist - use ingest_location() to create a dataset for given location
-        if not dataset.exists():
-            dataset = ingest_location(self.location)
-        df = pd.DataFrame(dataset["restaurants"])
-
-        return df
+        path = Path(f"corpora/{self.location}.json")
+        dataset = json.loads(path.read_text()) if path.exists() else ingest_location(self.location)
+        return pd.DataFrame(dataset["restaurants"])
     
     def load_or_create_models(self, X_data, k = 5):
         """
@@ -72,6 +68,9 @@ class CityModelGMM:
         gmm.fit(scaledX)
         # labels indicating assigned cluster for each restaurant in dataframe
         labels = gmm.predict(scaledX)
+
+        Path("models").mkdir(exist_ok=True)
+
         # Saving scaler and model
         joblib.dump(scaler, scaler_path)
         joblib.dump(gmm, gmm_path)
@@ -140,6 +139,7 @@ def recommend(preferences, constraints, model : CityModelGMM):
             final += scores[k] * WEIGHTS[k]
             
         results.append({
+            "place_id": venue["place_id"],
             "name": venue["name"], "suburb": venue["suburb"],
             "cuisine": venue["cuisine"], "price_level": venue["price_level"],
             "rating": venue["rating"], "cluster": int(labels[i]),
@@ -149,14 +149,15 @@ def recommend(preferences, constraints, model : CityModelGMM):
 
 class SwipeSession:
 
-    def __init__(self, preferences, constraints):
+    def __init__(self, preferences, constraints, cityModel : CityModelGMM):
         self.preferences = preferences
         self.constraints = constraints
-        self.shortlist = recommend(preferences, constraints)
+        self.shortlist = recommend(preferences, constraints, cityModel)
         self.seen = list()
         self.affinity = dict() # {cluster_ID: affinity}
         self.mode = "explore" # explore or exploit
-        self.current_lane = int() # cluster ID of current lane
+        self.current_lane = None # cluster ID of current lane
+        self.recently_rejected = None
         self.consec_nos = 0 # number of consecutive nos in current lane
         self.explored_lanes = list() # list of lanes explored so far
         self.swiped_yes = list() # list of venues swiped yes
@@ -164,27 +165,54 @@ class SwipeSession:
     def next_card(self):
 
         # If all venues seen - return None
-        if all(venue["name"] in self.seen for venue in self.shortlist):
+        if all(venue["place_id"] in self.seen for venue in self.shortlist):
             return None
     
         for venue in self.shortlist:
             venue_cluster = venue["cluster"]
 
             if self.mode == "exploit":
-                if venue["name"] not in self.seen and venue_cluster == self.current_lane:
-                    self.seen.append(venue["name"])
+                if venue["place_id"] not in self.seen and venue_cluster == self.current_lane:
+                    self.seen.append(venue["place_id"])
                     return venue
                 
             elif self.mode == "explore" and venue_cluster not in self.explored_lanes:
-                if venue["name"] not in self.seen:
-                    self.seen.append(venue["name"])
+                if venue["place_id"] not in self.seen:
+                    self.seen.append(venue["place_id"])
                     self.explored_lanes.append(venue_cluster)
                     self.current_lane = venue_cluster
                     return venue
-                
-            elif self.mode == "explore" and venue_cluster in self.explored_lanes:
-                if venue["name"] not in self.seen:
-                    self.seen.append(venue["name"])
+
+        # affinity fallback - if all clusters are explored, return to cluster with highest affinity.
+        if self.mode == "explore":
+            unseen = [v for v in self.shortlist if v["place_id"] not in self.seen]
+            candidates = {
+                cluster: affinity for cluster, affinity in self.affinity.items() if affinity > 0 and cluster != self.recently_rejected and any(v["cluster"] == cluster for v in unseen)
+            }
+            if candidates:
+                highest_affinity_cluster = max(candidates, key=candidates.get)
+
+                for venue in self.shortlist:
+                    if venue["place_id"] not in self.seen and venue["cluster"] == highest_affinity_cluster:
+                        self.seen.append(venue["place_id"])
+                        self.current_lane = highest_affinity_cluster
+                        self.mode = "exploit"
+                        return venue
+                    
+        # Return best unseen vensues if all clusters are explored and affinity is empty, skipping recently rejected cluster.
+        if self.mode == "explore":
+            for venue in self.shortlist:
+                if venue["cluster"] != self.recently_rejected and venue["place_id"] not in self.seen:
+                    self.seen.append(venue["place_id"])
+                    self.current_lane = venue["cluster"]
+                    return venue
+
+        # no other options left. return any unseen venue even if it is in recently rejected cluster.
+        if self.mode == "explore":
+            for venue in self.shortlist:
+                if venue["place_id"] not in self.seen:
+                    self.seen.append(venue["place_id"])
+                    self.current_lane = venue["cluster"]
                     return venue
 
         # Triggered when trying to exploit a lane with no venues leftover.     
@@ -203,20 +231,30 @@ class SwipeSession:
             self.affinity[venue_cluster] = self.affinity.get(venue_cluster, 0) + 1
             self.consec_nos = 0
             self.current_lane = venue_cluster
+            self.recently_rejected = None
             self.mode = "exploit"
-            self.swiped_yes.append(venue["name"])
+            self.swiped_yes.append(venue["place_id"])
 
         else:
+            self.affinity[venue_cluster] = self.affinity.get(venue_cluster, 0) - 1
             self.consec_nos += 1
             if self.consec_nos >= 2:
                 self.mode = "explore"
+                self.recently_rejected = venue_cluster
                 self.current_lane = None
                 self.consec_nos = 0
 
         return self.next_card()
 
+    def end_session(self):
+        """
+        Ends the swipe session and returns the list of venues that were swiped yes on. Need to gather details of all venues in swiped list such as name, suburb, cuisine and picutres. - will implement soon.
+        """
+        return self.swiped_yes
+
 # Test cases - made by claude
-s = SwipeSession({"price_level":2,"lively":0.5,"intimate":0.5,"casual":0.5,"trendy":0.5}, {})
+# (Out of date - i need to update these test cases, changes verified independently)
+s = SwipeSession({"price_level":2,"lively":0.5,"intimate":0.5,"casual":0.5,"trendy":0.5}, {}, model=CityModelGMM("melbourne"))
 c = s.next_card()
 count = 0
 while c:
@@ -225,7 +263,7 @@ while c:
     c = s.swipe(c, like=(c["cluster"] == 2))   # only ever likes cluster 2
 print("total shown:", count, "| unique:", len(set(s.seen)))
 
-s = SwipeSession({"price_level":2,"lively":0.5,"intimate":0.5,"casual":0.5,"trendy":0.5}, {})
+s = SwipeSession({"price_level":2,"lively":0.5,"intimate":0.5,"casual":0.5,"trendy":0.5}, {}, model=CityModelGMM("melbourne"))
 c = s.next_card(); count = 0
 while c:
     count += 1
